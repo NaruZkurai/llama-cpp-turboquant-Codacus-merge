@@ -1,0 +1,25 @@
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
+
+WORKDIR /build
+COPY . /build
+
+# Fix: add stub loading.html so UI asset provisioning doesn't fail
+RUN mkdir -p /build/tools/ui/dist && echo '<!DOCTYPE html><html><body></body></html>' > /build/tools/ui/dist/loading.html &&     mkdir -p /build/tools/ui/dist/_gzip && echo '<!DOCTYPE html><html><body></body></html>' | gzip > /build/tools/ui/dist/_gzip/loading.html.gz
+
+RUN apt-get update && apt-get install -y --no-install-recommends     build-essential cmake curl ca-certificates     && rm -rf /var/lib/apt/lists/*     && cmake -B build -DLLAMA_CUDA=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TOOLS=ON        -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda"        -DCMAKE_SHARED_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda"     && cmake --build build --config Release -j$(nproc) --target llama-server --target llama-bench
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends     libgomp1     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/build/bin/llama-server /usr/local/bin/llama-server
+COPY --from=builder /build/build/bin/llama-bench /usr/local/bin/llama-bench
+COPY --from=builder /build/build/bin/*.so* /usr/local/lib/
+RUN ldconfig /usr/local/lib
+
+WORKDIR /models
+EXPOSE 8080
+
+ENV GGML_CUDA_REGISTER_HOST=1
+
+ENTRYPOINT ["llama-server"]
