@@ -1,0 +1,14 @@
+FROM turboquant-builder-base:latest AS worker
+WORKDIR /build
+COPY . /build
+RUN printf "#include <string>\n#include <array>\nstruct llama_ui_asset {\n    std::string name;\n    const unsigned char * data;\n    std::size_t size;\n    std::string etag;\n    std::string type;\n};\ninline const llama_ui_asset * llama_ui_find_asset(const std::string &) { return nullptr; }\ninline bool llama_ui_use_gzip() { return false; }\ninline const std::array<llama_ui_asset, 0> & llama_ui_get_assets() { static const std::array<llama_ui_asset, 0> empty{}; return empty; }\n" > /build/tools/ui/ui.h && \
+    printf "#include \"ui.h\"\n" > /build/tools/ui/ui.cpp && \
+    printf "set(TARGET llama-ui)\nadd_library(\${TARGET} STATIC ui.cpp ui.h)\ntarget_include_directories(\${TARGET} PUBLIC .)\n" > /build/tools/ui/CMakeLists.txt && \
+    cmake -B build \
+      -DLLAMA_CUDA=ON \
+      -DLLAMA_BUILD_SERVER=ON \
+      -DLLAMA_BUILD_TOOLS=ON \
+      -DGGML_NATIVE=OFF \
+      -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda" \
+      -DCMAKE_SHARED_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs -lcuda"
+CMD ["/bin/bash", "-c", "nice -n 19 cmake --build /build/build --config Release -j$(nproc) --target llama-server --target llama-bench"]
