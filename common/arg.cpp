@@ -3240,6 +3240,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_TEMPLATE_FILE"));
     add_opt(common_arg(
+        {"--caveman-vocab"}, "FILE",
+        "path to caveman vocabulary JSON file with \"filler\" and \"terse\" token arrays for logit biasing",
+        [](common_params & params, const std::string & value) {
+            params.caveman_vocab = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CAVEMAN_VOCAB"));
+    add_opt(common_arg(
         {"--skip-chat-parsing"},
         {"--no-skip-chat-parsing"},
         string_format(

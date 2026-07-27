@@ -125,6 +125,7 @@ struct server_slot {
     // suffix out of mixed decode batches; the CUDA path is not stable when it is
     // evaluated concurrently with other active slots.
     bool prompt_checkpoint_restored = false;
+    bool repetition_detected = false;
 
     stop_type stop;
 
@@ -369,6 +370,16 @@ struct server_slot {
     }
 
     void update_batch(llama_batch & batch) {
+        if (repetition_detected) {
+            repetition_detected = false; // reset flag
+            // inject hint tokens into the batch so the model sees it
+            llama_tokens hint_toks = common_tokenize(ctx_tgt,
+                "\n\nWait - same result again. Try different approach. Abandon current strategy.\n", false);
+            for (auto htok : hint_toks) {
+                common_batch_add(batch, htok, prompt.tokens.pos_next(), { this->id }, true);
+                prompt.tokens.push_back(htok);
+            }
+        }
         if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.n_tokens;
@@ -1004,6 +1015,112 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        // Build logit bias for caveman/terse vocabulary
+        {
+            SRV_INF("%s", "building caveman logit bias from vocabulary...\n");
+
+            std::vector<std::string> filler_words;
+            std::vector<std::string> terse_words;
+            bool loaded_from_file = false;
+
+            // Try loading from JSON file if specified
+            std::string vocab_path = params_base.caveman_vocab;
+            if (!vocab_path.empty()) {
+                std::ifstream f(vocab_path);
+                if (f.is_open()) {
+                    try {
+                        json j;
+                        f >> j;
+                        if (j.contains("filler")) {
+                            for (auto & w : j["filler"]) filler_words.push_back(w);
+                        }
+                        if (j.contains("terse")) {
+                            for (auto & w : j["terse"]) terse_words.push_back(w);
+                        }
+                        loaded_from_file = true;
+                        SRV_INF("loaded caveman vocab from '%s': %zu filler, %zu terse\n",
+                                vocab_path.c_str(), filler_words.size(), terse_words.size());
+                    } catch (std::exception & e) {
+                        SRV_WRN("failed to parse caveman vocab file '%s': %s\n", vocab_path.c_str(), e.what());
+                    }
+                } else {
+                    SRV_WRN("caveman vocab file not found: '%s'\n", vocab_path.c_str());
+                }
+            }
+
+            // Fall back to built-in defaults
+            if (!loaded_from_file) {
+                const auto builtin_filler = {
+                    " the", " a", " an",
+                    " just", " really", " basically", " actually", " simply",
+                    " literally", " honestly", " absolutely", " definitely",
+                    " sure", " certainly", " welcome", " glad", " happy",
+                    " kindly", " please", " thanks",
+                    " of course", " no problem", " my pleasure",
+                    " maybe", " perhaps", " possibly", " probably",
+                    " somewhat", " quite", " rather", " pretty",
+                    " implementation", " additional", " approximately",
+                    " significantly", " consequently", " furthermore",
+                    " additionally", " subsequently", " alternatively",
+                    " utilize", " leverage", " facilitate", " optimize",
+                    " elaborate", " comprehensive", " extensive",
+                    " specifically", " particularly", " essentially",
+                    " regarding", " concerning", " considering"
+                };
+                const auto builtin_terse = {
+                    " fix", " bug", " run", " use", " get", " set", " call",
+                    " find", " try", " add", " del", " put", " make", " need",
+                    " help", " show", " look", " check", " test", " move",
+                    " copy", " list", " open", " read", " write", " edit",
+                    " feat", " chore", " refactor", " revert",
+                    " api", " db", " url", " uri", " http", " https",
+                    " json", " xml", " yaml", " toml", " csv",
+                    " cli", " gui", " ui", " ux", " ssh", " ssl", " tls",
+                    " big", " small", " new", " old", " fast", " slow",
+                    " hot", " cold", " hard", " soft", " high", " low",
+                    " on", " off", " yes", " no", " ok",
+                    " code", " file", " line", " func", " fn",
+                    " var", " val", " type", " data", " path", " dir",
+                    " int", " str", " bool", " arr", " obj",
+                    " min", " max", " sum", " avg", " len",
+                    " req", " res", " err", " msg",
+                    " src", " dst", " tmp", " cfg",
+                    " nit", " todo", " fixme", " hack", " xxx",
+                    " wip", " tbd", " aka", " eg", " ie", "=>", "if", "else","true"
+                };
+                for (auto & w : builtin_filler) filler_words.push_back(w);
+                for (auto & w : builtin_terse) terse_words.push_back(w);
+                SRV_INF("using built-in caveman vocab: %zu filler, %zu terse\n",
+                        filler_words.size(), terse_words.size());
+            }
+
+            // Tokenize each word and apply bias by token ID directly
+            // This handles any tokenizer format (BPE Ġ prefix, SentencePiece, etc.)
+            for (auto & word : filler_words) {
+                llama_tokens toks = common_tokenize(ctx_tgt, word, false);
+                if (toks.size() == 1) {
+                    params_base.sampling.logit_bias.push_back({toks[0], -0.3f});
+                } else if (toks.size() > 1) {
+                    // Multi-token word — bias all tokens in the sequence
+                    for (auto tok : toks) {
+                        params_base.sampling.logit_bias.push_back({tok, -0.15f});
+                    }
+                }
+            }
+            for (auto & word : terse_words) {
+                llama_tokens toks = common_tokenize(ctx_tgt, word, false);
+                if (toks.size() == 1) {
+                    params_base.sampling.logit_bias.push_back({toks[0], 0.2f});
+                } else if (toks.size() > 1) {
+                    for (auto tok : toks) {
+                        params_base.sampling.logit_bias.push_back({tok, 0.1f});
+                    }
+                }
+            }
+            SRV_INF("added %zu logit biases for caveman vocabulary\n",
+                params_base.sampling.logit_bias.size());
+        }
+
         n_ctx = llama_n_ctx(ctx_tgt);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
@@ -1365,6 +1482,49 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* force_pure_content    */ params_base.force_pure_content_parser
             };
+
+            // Pre-compute system prompt tokens for caveman style (cached at startup)
+            // Need to include a dummy user message because some templates reject
+            // system-only inputs (e.g., "No user query found in messages.")
+            if (params_base.use_jinja) {
+                const std::string DUMMY_MARKER = "__CAVEMAN_CACHE_MARKER__";
+                common_chat_templates_inputs sys_inputs;
+                {
+                    common_chat_msg sys_msg;
+                    sys_msg.role = "system";
+                    sys_msg.content = CAVEMAN_SYSTEM_PROMPT;
+                    sys_inputs.messages.push_back(std::move(sys_msg));
+                }
+                {
+                    common_chat_msg usr_msg;
+                    usr_msg.role = "user";
+                    usr_msg.content = DUMMY_MARKER;
+                    sys_inputs.messages.push_back(std::move(usr_msg));
+                }
+                sys_inputs.use_jinja = true;
+                sys_inputs.add_generation_prompt = false;
+                sys_inputs.add_bos = add_bos_token;
+                sys_inputs.add_eos = false;
+                sys_inputs.enable_thinking = false;
+                try {
+                    auto sys_params = common_chat_templates_apply(chat_params.tmpls.get(), sys_inputs);
+                    std::string full = sys_params.prompt;
+                    SRV_DBG("pre-compute template output (last 200): ...%s\n",
+                            (full.size() > 200 ? full.substr(full.size()-200).c_str() : full.c_str()));
+                    // Strip the dummy user message to get just the system prefix
+                    size_t marker_pos = full.find(DUMMY_MARKER);
+                    if (marker_pos != std::string::npos) {
+                        chat_params.cached_system_prompt = full.substr(0, marker_pos);
+                        chat_params.cached_system_tokens = common_tokenize(ctx_tgt, chat_params.cached_system_prompt, true);
+                        SRV_INF("pre-computed %zu system prompt tokens for caveman\n",
+                                chat_params.cached_system_tokens.size());
+                    } else {
+                        SRV_WRN("%s", "failed to locate marker in template output\n");
+                    }
+                } catch (std::exception & e) {
+                    SRV_WRN("failed to pre-compute system prompt: %s\n", e.what());
+                }
+            }
         }
 
         return true;
@@ -1740,6 +1900,50 @@ private:
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
+
+        // anti-loop guard: detect repeated lines in generated text
+        {
+            static constexpr size_t REPEAT_WINDOW = 800;
+            static constexpr int    REPEAT_THRESH = 2;
+            const std::string & txt = slot.generated_text;
+            if (txt.size() >= REPEAT_WINDOW) {
+                std::string tail = txt.substr(txt.size() - REPEAT_WINDOW);
+                std::map<std::string, int> line_counts;
+                size_t start = 0;
+                while (true) {
+                    size_t end = tail.find('\n', start);
+                    std::string line = tail.substr(start, end - start);
+                    if (!line.empty() && line.size() >= 4 && ++line_counts[line] >= REPEAT_THRESH) {
+                        if (slot.smpl) {
+                            SLT_WRN(slot, "%s", "repetition detected, forcing end of thinking");
+                            common_sampler_reasoning_budget_force(slot.smpl.get());
+                            slot.repetition_detected = true;
+                        }
+                        break;
+                    }
+                    if (end == std::string::npos) break;
+                    start = end + 1;
+                }
+            }
+        }
+
+        // thinking-done-but-no-output guard: if </think> emitted but nothing follows, force output
+        {
+            static const std::string think_end_tag = "</think>";
+            const std::string & txt = slot.generated_text;
+            size_t pos = txt.rfind(think_end_tag);
+            if (pos != std::string::npos) {
+                // check if there is any non-whitespace content after </think>
+                std::string after = txt.substr(pos + think_end_tag.size());
+                if (after.find_first_not_of(" \t\n\r") == std::string::npos && slot.n_decoded > 50) {
+                    // thinking ended but no output — force generation to continue past the tag
+                    if (slot.smpl) {
+                        SLT_WRN(slot, "%s", "thinking ended with no output, forcing continuation");
+                        common_sampler_reasoning_budget_force(slot.smpl.get());
+                    }
+                }
+            }
+        }
 
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated_text) < slot.generated_text.size();
@@ -4078,12 +4282,36 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
         }
 
-        // process prompt
+        // process prompt (with cached system prefix optimization)
         std::vector<server_tokens> inputs;
 
         if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files));
+        } else if (prompt.is_string() && !meta->chat_params.cached_system_prompt.empty()) {
+            const std::string & prompt_str = prompt.get<std::string>();
+            const std::string & cached_prefix = meta->chat_params.cached_system_prompt;
+            if (prompt_str.size() >= cached_prefix.size() &&
+                prompt_str.compare(0, cached_prefix.size(), cached_prefix) == 0) {
+                // Prompt starts with cached system prefix — only tokenize the variable suffix
+                std::string suffix = prompt_str.substr(cached_prefix.size());
+                auto suffix_tokens = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, suffix, false, true);
+                if (!suffix_tokens.empty() && !meta->chat_params.cached_system_tokens.empty()) {
+                    // Build result: cached prefix + variable suffix
+                    server_tokens combined;
+                    combined.insert(meta->chat_params.cached_system_tokens);
+                    // Append suffix tokens
+                    for (auto t : suffix_tokens[0].get_tokens()) {
+                        combined.push_back(t);
+                    }
+                    inputs.push_back(std::move(combined));
+                } else {
+                    // Fallback: tokenize the full prompt
+                    inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+                }
+            } else {
+                inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);
+            }
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true);

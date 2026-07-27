@@ -15,6 +15,8 @@
 
 using json = nlohmann::ordered_json;
 
+extern const char * const CAVEMAN_SYSTEM_PROMPT;
+
 #define SLT_DBG(slot, fmt, ...) LOG_DBG("slot %12.*s: id %2d | task %d | " fmt, 12, __func__, (slot).id, ((slot).task ? (slot).task->id : -1), __VA_ARGS__)
 #define SLT_TRC(slot, fmt, ...) LOG_TRC("slot %12.*s: id %2d | task %d | " fmt, 12, __func__, (slot).id, ((slot).task ? (slot).task->id : -1), __VA_ARGS__)
 #define SLT_INF(slot, fmt, ...) LOG_INF("slot %12.*s: id %2d | task %d | " fmt, 12, __func__, (slot).id, ((slot).task ? (slot).task->id : -1), __VA_ARGS__)
@@ -304,6 +306,10 @@ struct server_chat_params {
     std::string reasoning_budget_message;
     std::string media_path;
     bool force_pure_content = false;
+
+    // Pre-computed system prompt for caveman style (cached at startup)
+    std::string cached_system_prompt;   // rendered prompt string (e.g. "<|im_start|>system\nCAVEMAN...<|im_end|>\n")
+    std::vector<llama_token> cached_system_tokens; // pre-tokenized version
 };
 
 // used by /completions endpoint

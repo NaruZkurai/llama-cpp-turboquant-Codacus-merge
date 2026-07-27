@@ -596,10 +596,10 @@ std::string common_chat_format_example(const struct common_chat_templates *     
         msg.content = content;
         inputs.messages.push_back(msg);
     };
-    add_simple_msg("system", "You are a helpful assistant");
-    add_simple_msg("user", "Hello");
-    add_simple_msg("assistant", "Hi there");
-    add_simple_msg("user", "How are you?");
+    add_simple_msg("system", "CAVEMAN DIRECTIVE: Be concise. Drop filler, pleasantries, hedging. Technical terms exact. Code unchanged.");
+    add_simple_msg("user", "explain recursion");
+    add_simple_msg("assistant", "Function call self. Base case stop. Stack unwind. Example: factorial(n) = n * factorial(n-1).");
+    add_simple_msg("user", "show code");
     return common_chat_templates_apply(tmpls, inputs).prompt;
 }
 
