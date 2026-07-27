@@ -1045,6 +1045,22 @@ json oaicompat_chat_params_parse(
 
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
+    // Inject caveman-style system prompt as default preference
+    {
+        static const char * caveman_prompt = "CAVEMAN DIRECTIVE: Be concise. "
+            "Drop filler (just/really/basically/actually/simply), pleasantries (sure/certainly/of course/happy to), hedging. "
+            "Short synonyms OK. No tool-call narration. "
+            "Technical terms exact. Code blocks unchanged. No decorative tables/emoji. "
+            "But keep full reasoning quality - think clearly, explain accurately.";
+        if (inputs.messages.empty() || inputs.messages.front().role != "system") {
+            common_chat_msg sys_msg;
+            sys_msg.role = "system";
+            sys_msg.content = caveman_prompt;
+            inputs.messages.insert(inputs.messages.begin(), std::move(sys_msg));
+        } else {
+            inputs.messages.front().content = std::string(caveman_prompt) + "\n\n" + inputs.messages.front().content;
+        }
+    }
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();

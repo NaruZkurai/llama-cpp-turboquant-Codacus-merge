@@ -171,4 +171,38 @@ if (LLAMA_LLGUIDANCE)
     endif()
 endif()
 
+if (LLAMA_GIGATOKEN)
+    # Set GIGATOKEN_DIR to the path of the gigatoken repository. Example:
+    #   cmake .. -DLLAMA_GIGATOKEN=ON -DGIGATOKEN_DIR=/path/to/gigatoken
+    if (NOT GIGATOKEN_DIR)
+        message(FATAL_ERROR "LLAMA_GIGATOKEN requires -DGIGATOKEN_DIR=<path> pointing to a local checkout of https://github.com/marcelroed/gigatoken")
+    endif()
+    set(GIGATOKEN_SRC ${GIGATOKEN_DIR})
+    set(GIGATOKEN_PATH ${GIGATOKEN_SRC}/target/release)
+    set(GIGATOKEN_LIB_NAME "${CMAKE_STATIC_LIBRARY_PREFIX}gigatoken_ffi${CMAKE_STATIC_LIBRARY_SUFFIX}")
+
+    if (NOT EXISTS ${GIGATOKEN_PATH}/${GIGATOKEN_LIB_NAME})
+        message(FATAL_ERROR "Gigatoken FFI library not found at ${GIGATOKEN_PATH}/${GIGATOKEN_LIB_NAME}. Build it first with: cd ${GIGATOKEN_SRC} && RUSTC_BOOTSTRAP=1 cargo build --release --package gigatoken_ffi")
+    endif()
+
+    target_compile_definitions(${TARGET} PUBLIC LLAMA_USE_GIGATOKEN)
+
+    add_library(gigatoken_ffi STATIC IMPORTED)
+    set_target_properties(gigatoken_ffi PROPERTIES IMPORTED_LOCATION ${GIGATOKEN_PATH}/${GIGATOKEN_LIB_NAME})
+
+    target_include_directories(${TARGET} PRIVATE ${GIGATOKEN_SRC}/include)
+    target_link_libraries(${TARGET} PRIVATE gigatoken_ffi)
+    # Gigatoken depends on pyo3, so we need Python for symbol resolution
+    find_package(Python3 COMPONENTS Development REQUIRED)
+    if (WIN32)
+        target_link_libraries(${TARGET} PRIVATE Python3::Python ws2_32 userenv ntdll bcrypt)
+    elseif (APPLE)
+        find_library(SECURITY_FRAMEWORK Security)
+        find_library(CORE_FOUNDATION_FRAMEWORK CoreFoundation)
+        target_link_libraries(${TARGET} PRIVATE Python3::Python ${SECURITY_FRAMEWORK} ${CORE_FOUNDATION_FRAMEWORK})
+    else()
+        target_link_libraries(${TARGET} PRIVATE Python3::Python dl pthread)
+    endif()
+endif()
+
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)

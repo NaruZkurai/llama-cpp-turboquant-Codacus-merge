@@ -91,6 +91,10 @@ llama_context::llama_context(
 
     cparams.ctx_other = nullptr;
 
+#ifdef LLAMA_USE_GIGATOKEN
+    cparams.use_gigatoken = params.use_gigatoken;
+#endif
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
@@ -408,6 +412,11 @@ llama_context::llama_context(
 
     // Initialize the full vocabulary token ids for backend samplers.
     {
+#ifdef LLAMA_USE_GIGATOKEN
+        if (cparams.use_gigatoken) {
+            const_cast<llama_vocab&>(model.vocab).enable_gigatoken(true);
+        }
+#endif
         const int n_vocab = model.vocab.n_tokens();
 
         sampling.token_ids_full_vocab.resize(n_vocab);
@@ -3479,6 +3488,9 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+#ifdef LLAMA_USE_GIGATOKEN
+        /*.use_gigatoken               =*/ false,
+#endif
     };
 
     return result;

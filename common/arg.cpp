@@ -2044,6 +2044,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_extra_bufts = !value;
         }
     ).set_env("LLAMA_ARG_REPACK"));
+#ifdef LLAMA_USE_GIGATOKEN
+    add_opt(common_arg(
+        {"--gigatoken"},
+        "use Gigatoken SIMD-accelerated tokenizer backend",
+        [](common_params & params) {
+            params.use_gigatoken = true;
+        }
+    ));
+#endif
     add_opt(common_arg(
         {"--no-host"},
         "bypass host buffer allowing extra buffers to be used",

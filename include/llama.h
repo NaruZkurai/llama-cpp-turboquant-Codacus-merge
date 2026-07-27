@@ -77,6 +77,7 @@ extern "C" {
         LLAMA_VOCAB_TYPE_UGM    = 4, // T5 tokenizer based on Unigram
         LLAMA_VOCAB_TYPE_RWKV   = 5, // RWKV tokenizer based on greedy tokenization
         LLAMA_VOCAB_TYPE_PLAMO2 = 6, // PLaMo-2 tokenizer based on Aho-Corasick with dynamic programming
+        LLAMA_VOCAB_TYPE_GIGATOKEN = 7, // Gigatoken backend (SIMD-accelerated)
     };
 
     enum llama_rope_type {
@@ -395,6 +396,10 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+#ifdef LLAMA_USE_GIGATOKEN
+        bool use_gigatoken; // use Gigatoken SIMD-accelerated tokenizer backend
+#endif
     };
 
     struct llama_model_tensor_override {

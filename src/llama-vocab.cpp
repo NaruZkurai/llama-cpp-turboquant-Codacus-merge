@@ -19,7 +19,12 @@
 #include <map>
 #include <queue>
 #include <set>
+#include <sstream>
 #include <unordered_map>
+
+#ifdef LLAMA_USE_GIGATOKEN
+#include "gigatoken_ffi.h"
+#endif
 
 //
 // helpers
@@ -1729,6 +1734,84 @@ private:
     const llama_vocab & vocab;
 };
 
+#ifdef LLAMA_USE_GIGATOKEN
+//
+// Gigatoken tokenizer (SIMD-accelerated, via C FFI bridge)
+//
+
+struct llm_tokenizer_gigatoken : llm_tokenizer {
+    llm_tokenizer_gigatoken(const llama_vocab & vocab, std::string tokenizer_json)
+        : gt_handle(nullptr)
+    {
+        gt_handle = gt_create(
+            (const uint8_t *)tokenizer_json.data(),
+            (int)tokenizer_json.size()
+        );
+        if (!gt_handle) {
+            fprintf(stderr, "Warning: Failed to create Gigatoken tokenizer, falling back\n");
+        }
+    }
+
+    ~llm_tokenizer_gigatoken() {
+        if (gt_handle) {
+            gt_destroy(gt_handle);
+        }
+    }
+
+    // Disable copy, allow move
+    llm_tokenizer_gigatoken(const llm_tokenizer_gigatoken &) = delete;
+    llm_tokenizer_gigatoken & operator=(const llm_tokenizer_gigatoken &) = delete;
+
+    gt_tokenizer * gt_handle;
+};
+
+struct llm_tokenizer_gigatoken_session {
+    llm_tokenizer_gigatoken_session(
+        const llama_vocab & vocab,
+        const llm_tokenizer_gigatoken & tokenizer
+    ) : vocab(vocab), tokenizer(tokenizer) {}
+
+    void tokenize(const std::string & text, std::vector<llama_token> & output) {
+        if (!tokenizer.gt_handle) {
+            // Fallback: empty output
+            return;
+        }
+
+        // Fork for thread safety (each session gets its own cache)
+        gt_tokenizer * local = gt_fork(tokenizer.gt_handle);
+        if (!local) {
+            local = tokenizer.gt_handle; // use shared if fork not supported
+        }
+
+        // First call with small buffer to probe size
+        int32_t buf[256];
+        int n = gt_encode(local, (const uint8_t *)text.data(), (int)text.size(), buf, 256);
+        if (n > 256) {
+            // Need larger buffer
+            std::vector<int32_t> large_buf(n);
+            n = gt_encode(local, (const uint8_t *)text.data(), (int)text.size(), large_buf.data(), n);
+            output.reserve(output.size() + n);
+            for (int i = 0; i < n; i++) {
+                output.push_back((llama_token)large_buf[i]);
+            }
+        } else if (n > 0) {
+            output.reserve(output.size() + n);
+            for (int i = 0; i < n; i++) {
+                output.push_back((llama_token)buf[i]);
+            }
+        }
+
+        if (local != tokenizer.gt_handle) {
+            gt_destroy(local);
+        }
+    }
+
+    const llama_vocab & vocab;
+    const llm_tokenizer_gigatoken & tokenizer;
+};
+
+#endif
+
 //
 // impl
 //
@@ -1835,6 +1918,11 @@ struct llama_vocab::impl {
 
     std::vector<char> precompiled_charsmap;
 
+#ifdef LLAMA_USE_GIGATOKEN
+    bool use_gigatoken = false;
+    std::unique_ptr<llm_tokenizer_gigatoken> gigatokenizer;
+#endif
+
     impl(const llama_vocab & vocab) : vocab(vocab) {
     }
 
@@ -1908,6 +1996,10 @@ struct llama_vocab::impl {
 private:
     const llama_vocab & vocab;
 };
+
+#ifdef LLAMA_USE_GIGATOKEN
+static std::string build_tokenizer_json_from_vocab(const llama_vocab & vocab);
+#endif
 
 void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
     struct gguf_context * ctx = ml.metadata;
@@ -2468,6 +2560,35 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
     }
 
     init_tokenizer(type);
+
+#ifdef LLAMA_USE_GIGATOKEN
+    if (use_gigatoken && (type == LLAMA_VOCAB_TYPE_BPE || type == LLAMA_VOCAB_TYPE_SPM)) {
+        std::string tokenizer_json = build_tokenizer_json_from_vocab(vocab);
+        gigatokenizer = std::make_unique<llm_tokenizer_gigatoken>(vocab, std::move(tokenizer_json));
+        if (gigatokenizer && gigatokenizer->gt_handle) {
+            LLAMA_LOG_INFO("%s: using Gigatoken tokenizer backend\n", __func__);
+
+            // Set pretokenizer type based on the model's pre-tokenizer type
+            int ret = 0;
+            switch (pre_type) {
+                case LLAMA_VOCAB_PRE_TYPE_GPT2:  ret = gt_set_pretokenizer_type(gigatokenizer->gt_handle, "gpt2"); break;
+                case LLAMA_VOCAB_PRE_TYPE_LLAMA3:
+                case LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM: ret = gt_set_pretokenizer_type(gigatokenizer->gt_handle, "gpt2"); break;
+                case LLAMA_VOCAB_PRE_TYPE_QWEN2: ret = gt_set_pretokenizer_type(gigatokenizer->gt_handle, "qwen2"); break;
+                case LLAMA_VOCAB_PRE_TYPE_QWEN35:ret = gt_set_pretokenizer_type(gigatokenizer->gt_handle, "qwen35"); break;
+                case LLAMA_VOCAB_PRE_TYPE_KIMI_K2:ret = gt_set_pretokenizer_type(gigatokenizer->gt_handle, "kimi"); break;
+                case LLAMA_VOCAB_PRE_TYPE_GPT4O: ret = gt_set_pretokenizer_type(gigatokenizer->gt_handle, "gpt4"); break;
+                default: break;
+            }
+            if (ret != 0) {
+                LLAMA_LOG_WARN("%s: failed to set pretokenizer type for pre_type %d\n", __func__, pre_type);
+            }
+        } else {
+            LLAMA_LOG_WARN("%s: failed to create Gigatoken tokenizer, using native\n", __func__);
+            gigatokenizer.reset();
+        }
+    }
+#endif
 
     // determine the newline token: LLaMA "<0x0A>" == 10 == '\n', Falcon 193 == '\n'
     if (type == LLAMA_VOCAB_TYPE_SPM) {
@@ -3096,6 +3217,83 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
     return id_to_token.at(id).attr;
 }
 
+#ifdef LLAMA_USE_GIGATOKEN
+/// Build a HuggingFace tokenizer.json from llama.cpp's in-memory vocab data.
+/// Uses only public llama_vocab API so it can live outside the impl struct.
+static std::string build_tokenizer_json_from_vocab(const llama_vocab & vocab) {
+    std::ostringstream json;
+    json << "{";
+
+    const bool is_spm = (vocab.get_type() == LLAMA_VOCAB_TYPE_SPM);
+    json << "\"version\":\"1.0\",";
+    json << "\"model\":{";
+    json << "\"type\":\"BPE\",";
+    json << "\"byte_fallback\":" << (is_spm ? "true" : "false") << ",";
+
+    // Vocab: {"token": id, ...}
+    json << "\"vocab\":{";
+    bool first = true;
+    for (int i = 0; i < (int)vocab.n_tokens(); i++) {
+        if (!first) json << ",";
+        first = false;
+        std::string text(vocab.token_get_text(i));
+        std::string escaped;
+        for (char c : text) {
+            switch (c) {
+                case '"': escaped += "\\\""; break;
+                case '\\': escaped += "\\\\"; break;
+                case '\n': escaped += "\\n"; break;
+                case '\r': escaped += "\\r"; break;
+                case '\t': escaped += "\\t"; break;
+                default:
+                    if ((unsigned char)c < 0x20) {
+                        char buf[8];
+                        snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
+                        escaped += buf;
+                    } else {
+                        escaped += c;
+                    }
+            }
+        }
+        json << "\"" << escaped << "\":" << i;
+    }
+    json << "},";
+
+    // Merges: ["a b", ...]
+    json << "\"merges\":[";
+    first = true;
+    auto merges = vocab.get_bpe_merges();
+    for (auto & merge : merges) {
+        if (!first) json << ",";
+        first = false;
+        json << "\"" << merge << "\"";
+    }
+    json << "]";
+
+    json << "},"; // close model
+
+    // Added tokens (special tokens)
+    json << "\"added_tokens\":[";
+    first = true;
+    for (int i = 0; i < (int)vocab.n_tokens(); i++) {
+        auto attr = vocab.token_get_attr(i);
+        if (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_UNUSED)) {
+            if (!first) json << ",";
+            first = false;
+            json << "{";
+            json << "\"id\":" << i << ",";
+            json << "\"content\":\"" << vocab.token_get_text(i) << "\",";
+            json << "\"special\":true";
+            json << "}";
+        }
+    }
+    json << "]";
+
+    json << "}";
+    return json.str();
+}
+#endif
+
 void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
     LLAMA_LOG_DEBUG("%s: initializing tokenizer for type %d\n", __func__, type);
 
@@ -3309,6 +3507,26 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
     switch (get_type()) {
         case LLAMA_VOCAB_TYPE_SPM:
             {
+#ifdef LLAMA_USE_GIGATOKEN
+                if (use_gigatoken && gigatokenizer && gigatokenizer->gt_handle) {
+                    if (add_special && add_bos && special_bos_id != LLAMA_TOKEN_NULL) {
+                        output.push_back(special_bos_id);
+                    }
+                    for (const auto & fragment : fragment_buffer) {
+                        if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+                            std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
+                            llm_tokenizer_gigatoken_session session(vocab, *gigatokenizer);
+                            session.tokenize(text, output);
+                        } else {
+                            output.push_back(fragment.token);
+                        }
+                    }
+                    if (add_special && add_eos && special_eos_id != LLAMA_TOKEN_NULL) {
+                        output.push_back(special_eos_id);
+                    }
+                    break;
+                }
+#endif
                 // OG tokenizer behavior:
                 //
                 // tokenizer.encode('', add_special_tokens=True)  returns [1]
@@ -3360,6 +3578,28 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
             } break;
         case LLAMA_VOCAB_TYPE_BPE:
             {
+#ifdef LLAMA_USE_GIGATOKEN
+                if (use_gigatoken && gigatokenizer && gigatokenizer->gt_handle) {
+                    if (add_special && add_bos && special_bos_id != LLAMA_TOKEN_NULL) {
+                        output.push_back(special_bos_id);
+                    }
+                    for (const auto & fragment : fragment_buffer) {
+                        if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+                            llm_tokenizer_gigatoken_session session(vocab, *gigatokenizer);
+                            session.tokenize(
+                                fragment.raw_text.substr(fragment.offset, fragment.length),
+                                output
+                            );
+                        } else {
+                            output.push_back(fragment.token);
+                        }
+                    }
+                    if (add_special && add_eos && special_eos_id != LLAMA_TOKEN_NULL) {
+                        output.push_back(special_eos_id);
+                    }
+                    break;
+                }
+#endif
                 // it calls some other methods that are not exist in llm_tokenizer,
                 // here just cast it to bpe tokenizer object
                 const llm_tokenizer_bpe * tok_bpe = static_cast<const llm_tokenizer_bpe *>(tokenizer.get());
@@ -4104,6 +4344,12 @@ std::string llama_vocab::detokenize(const std::vector<llama_token> & tokens, boo
 void llama_vocab::print_info() const {
     pimpl->print_info();
 }
+
+#ifdef LLAMA_USE_GIGATOKEN
+void llama_vocab::enable_gigatoken(bool enable) {
+    pimpl->use_gigatoken = enable;
+}
+#endif
 
 //
 // interface implementation

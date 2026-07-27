@@ -578,6 +578,10 @@ struct common_params {
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
 
+#ifdef LLAMA_USE_GIGATOKEN
+    bool use_gigatoken = false;
+#endif
+
     // finetune
     struct lr_opt lr;
     enum ggml_opt_optimizer_type optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;

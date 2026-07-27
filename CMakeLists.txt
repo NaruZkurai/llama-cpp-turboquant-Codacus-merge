@@ -116,8 +116,9 @@ option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT}
 option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
 
 # 3rd party libs
-option(LLAMA_OPENSSL    "llama: use openssl to support HTTPS" ON)
-option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured output in common utils" OFF)
+option(LLAMA_OPENSSL     "llama: use openssl to support HTTPS" ON)
+option(LLAMA_LLGUIDANCE  "llama-common: include LLGuidance library for structured output in common utils" OFF)
+option(LLAMA_GIGATOKEN   "llama: use Gigatoken tokenizer backend for faster encoding" OFF)
 
 
 # Required for relocatable CMake package

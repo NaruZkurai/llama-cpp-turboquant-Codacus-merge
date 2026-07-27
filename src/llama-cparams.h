@@ -54,4 +54,8 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+
+#ifdef LLAMA_USE_GIGATOKEN
+    bool use_gigatoken;
+#endif
 };

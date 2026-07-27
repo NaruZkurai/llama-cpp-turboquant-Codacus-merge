@@ -64,6 +64,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_WHITESPACE        = 53,
     LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI = 54,
     LLAMA_VOCAB_PRE_TYPE_MELLUM2           = 55,
+    LLAMA_VOCAB_PRE_TYPE_GIGATOKEN         = 56,
 };
 
 struct LLM_KV;
@@ -196,6 +197,10 @@ struct llama_vocab {
                                       bool   special) const;
 
     void print_info() const;
+
+#ifdef LLAMA_USE_GIGATOKEN
+    void enable_gigatoken(bool enable);
+#endif
 
 private:
     struct impl;
